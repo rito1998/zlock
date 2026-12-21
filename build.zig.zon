@@ -2,11 +2,11 @@
     .name = .zlock,
     .version = "0.3.0",
     .fingerprint = 0xd38b4b61a9577ae9,
-    .minimum_zig_version = "0.17.1",
+    .minimum_zig_version = "0.18.0-dev.1260+833623422",
     .dependencies = .{
         .clap = .{
-            .url = "git+https://github.com/hejsil/zig-clap#05faf3905e8548f5cc269a8836e154065e70128d",
-            .hash = "clap-0.12.0-oBajB4XpAQCF1WRKnD5KOKPsnwwT_NNdAJ7Ww3irYJac",
+            .url = "git+https://github.com/hejsil/zig-clap#d7b9b5727f2ad156144a889141b14bbfc45de687",
+            .hash = "clap-0.12.0-oBajB2npAQA1NBv-WsHcHjCiIFFuo5cP4uXaferyf5V2",
         },
     },
     .paths = .{
