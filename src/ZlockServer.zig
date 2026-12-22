@@ -18,12 +18,11 @@ const Writer = Io.Writer;
 const SplitIterator = std.mem.SplitIterator(u8, .sequence);
 const IpAddress = net.IpAddress;
 const Stream = net.Stream;
-const ArrayList = std.ArrayList;
 const Mutex = std.Io.Mutex;
 const Timestamp = Io.Timestamp;
 
 address: IpAddress,
-locks: *ArrayList(Lock),
+locks: *std.StringHashMap(Lock),
 mutex: *Mutex,
 
 const command = enum {
@@ -57,23 +56,23 @@ const response = enum {
 };
 
 pub fn format(self: *const ZlockServer, writer: *Writer) Writer.Error!void {
-    try writer.print("zlock server at {f} ({d} locks)", .{ self.address, self.locks.items.len });
+    try writer.print("zlock server at {f} ({d} locks)", .{ self.address, self.locks.count() });
     try writer.flush();
 }
 
 pub fn logLocks(self: *const ZlockServer, io: Io) !void {
     const now = Timestamp.now(io, .real);
     log.info("-------------------- LOCKS --------------------", .{});
-    if (self.locks.items.len > 0) {
-        for (self.locks.items) |lock| {
-            log.info("- {f} (expires in {d} seconds)", .{
-                lock,
-                now.durationTo(lock.expiration).toSeconds(),
-            });
-        }
-    } else {
-        log.info("no locks", .{});
+    var iter = self.locks.iterator();
+
+    while (iter.next()) |lock| {
+        log.info("- {f} name={s} (expires in {d} seconds)", .{
+            lock.value_ptr,
+            lock.key_ptr.*,
+            now.durationTo(lock.value_ptr.expiration).toSeconds(),
+        });
     }
+
     log.info("-----------------------------------------------", .{});
 }
 
@@ -84,12 +83,13 @@ pub fn logLocks(self: *const ZlockServer, io: Io) !void {
 fn lockExpirationHandler(self: *const ZlockServer, io: Io) Cancelable!void {
     while (true) {
         try self.mutex.lock(io);
-        if (self.locks.items.len > 0) {
-            for (self.locks.items) |*lock| {
-                if (lock.isExpired(.now(io, .real))) {
-                    if (lock.state == .locked) {
-                        log.warn("lock {d} expired", .{lock.id});
-                        lock.unlock();
+        if (self.locks.count() > 0) {
+            var iter = self.locks.iterator();
+            while (iter.next()) |lock| {
+                if (lock.value_ptr.isExpired(.now(io, .real))) {
+                    if (lock.value_ptr.state == .locked) {
+                        log.warn("lock {s} expired", .{lock.key_ptr.*});
+                        lock.value_ptr.unlock();
                     }
                 }
             }
@@ -206,14 +206,17 @@ fn commandCreate(self: *const ZlockServer, allocator: Allocator, io: Io, args: *
         return Cancelable.Canceled;
     };
 
-    const lock = self.getLockByName(lock_name);
-    if (lock != null) {
+    if (self.locks.contains(lock_name)) {
         log.info("lock {s} already exists, denying create from {f}", .{ lock_name, connection.socket.address });
         writer.interface.print("{s}\n", .{@tagName(response.already_exists)}) catch return Cancelable.Canceled;
         writer.interface.flush() catch return Cancelable.Canceled;
     } else {
         const new_lock: Lock = .init(std.hash.Adler32.hash(lock_name), .zero);
-        self.locks.append(allocator, new_lock) catch return Cancelable.Canceled;
+        const owned_lock_name = allocator.dupe(u8, lock_name) catch return Cancelable.Canceled;
+        self.locks.put(owned_lock_name, new_lock) catch {
+            allocator.free(owned_lock_name);
+            return Cancelable.Canceled;
+        };
         writer.interface.print("{s}\n", .{@tagName(response.created)}) catch return Cancelable.Canceled;
         writer.interface.flush() catch return Cancelable.Canceled;
     }
@@ -257,7 +260,7 @@ fn commandTrylock(self: *const ZlockServer, allocator: Allocator, io: Io, args: 
         return Cancelable.Canceled;
     };
 
-    const lock = self.getLockByName(lock_name) orelse {
+    const lock = self.locks.getPtr(lock_name) orelse {
         writer.interface.print("{s}\n", .{@tagName(response.not_found)}) catch return Cancelable.Canceled;
         writer.interface.flush() catch return Cancelable.Canceled;
         return Cancelable.Canceled;
@@ -301,6 +304,7 @@ fn commandLock(self: *const ZlockServer, allocator: Allocator, io: Io, args: *Sp
         writer.interface.flush() catch return Cancelable.Canceled;
         return Cancelable.Canceled;
     };
+    log.debug("lock_name={s} len={d}", .{ lock_name, lock_name.len });
 
     const expiration_arg = res.positionals[1] orelse {
         log.info("missing expiration milliseconds from {f}", .{connection.socket.address});
@@ -313,8 +317,8 @@ fn commandLock(self: *const ZlockServer, allocator: Allocator, io: Io, args: *Sp
         return Cancelable.Canceled;
     };
 
-    var lock = self.getLockByName(lock_name) orelse {
-        writer.interface.print("{s}\n", .{@tagName(response.not_found)}) catch return Io.Cancelable.Canceled;
+    var lock = self.locks.getPtr(lock_name) orelse {
+        writer.interface.print("{s} -> {s}\n", .{ lock_name, @tagName(response.not_found) }) catch return Io.Cancelable.Canceled;
         writer.interface.flush() catch return Io.Cancelable.Canceled;
         return Io.Cancelable.Canceled;
     };
@@ -325,7 +329,7 @@ fn commandLock(self: *const ZlockServer, allocator: Allocator, io: Io, args: *Sp
         try self.mutex.lock(io);
 
         // Re-resolve lock after releasing mutex, as the array may have moved.
-        lock = self.getLockByName(lock_name) orelse {
+        lock = self.locks.getPtr(lock_name) orelse {
             writer.interface.print("{s}\n", .{@tagName(response.not_found)}) catch return Io.Cancelable.Canceled;
             writer.interface.flush() catch return Io.Cancelable.Canceled;
             return Io.Cancelable.Canceled;
@@ -362,8 +366,9 @@ fn commandUnlock(self: *const ZlockServer, allocator: Allocator, io: Io, args: *
         writer.interface.flush() catch return Cancelable.Canceled;
         return Cancelable.Canceled;
     };
+    log.debug("lock_name={s} len={d}", .{ lock_name, lock_name.len });
 
-    const lock = self.getLockByName(lock_name) orelse {
+    const lock = self.locks.getPtr(lock_name) orelse {
         writer.interface.print("{s}\n", .{@tagName(response.not_found)}) catch return Cancelable.Canceled;
         writer.interface.flush() catch return Cancelable.Canceled;
         return Cancelable.Canceled;
@@ -400,13 +405,13 @@ fn commandHelp(io: Io, connection: Stream) Cancelable!void {
     writer.interface.flush() catch return Cancelable.Canceled;
 }
 
-pub fn getLockByName(self: *const ZlockServer, lock_name: []const u8) ?*Lock {
-    if (self.locks.items.len > 0) {
-        for (self.locks.items) |*lock| {
-            if (lock.id == std.hash.Adler32.hash(lock_name)) {
-                return lock;
-            }
-        }
-    }
-    return null;
+test "test StringHashMap in zig" {
+    var map = std.StringHashMap(u32).init(std.testing.allocator);
+    defer map.deinit();
+
+    try map.put("abc", 1998);
+    log.warn("map.count()={d}", .{map.count()});
+
+    const value = map.get("abc") orelse return log.debug("not found", .{});
+    log.warn("found abc = {d}", .{value});
 }

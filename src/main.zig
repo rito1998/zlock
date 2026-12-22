@@ -145,7 +145,7 @@ fn commandServer(allocator: Allocator, io: Io, iter: *process.Args.Iterator) !vo
     }
 
     // a list of locks
-    var locks = try ArrayList(Lock).initCapacity(allocator, 0);
+    var locks = std.StringHashMap(Lock).init(allocator);
     var mutex = Mutex.init;
     const server: ZlockServer = .{
         .address = address,

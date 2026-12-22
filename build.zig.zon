@@ -2,7 +2,7 @@
     .name = .zlock,
     .version = "0.3.0",
     .fingerprint = 0xd38b4b61a9577ae9,
-    .minimum_zig_version = "0.18.0-dev.1260+833623422",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .clap = .{
             .url = "git+https://github.com/hejsil/zig-clap#d7b9b5727f2ad156144a889141b14bbfc45de687",
