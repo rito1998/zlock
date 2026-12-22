@@ -8,12 +8,10 @@ const log = std.log;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const ArrayList = std.ArrayList;
-const Mutex = std.Io.Mutex;
 const IpAddress = Io.net.IpAddress;
 const Client = std.http.Client;
 
 const ZlockServer = @import("ZlockServer.zig");
-const Lock = @import("Lock.zig");
 
 const commands = enum {
     create,
@@ -144,16 +142,10 @@ fn commandServer(allocator: Allocator, io: Io, iter: *process.Args.Iterator) !vo
         };
     }
 
-    // a list of locks
-    var locks = std.StringHashMap(Lock).init(allocator);
-    var mutex = Mutex.init;
-    const server: ZlockServer = .{
-        .address = address,
-        .locks = &locks,
-        .mutex = &mutex,
-    };
+    var server = ZlockServer.init(allocator, address);
+    defer server.deinit();
 
-    try server.start(allocator, io);
+    try server.start(io);
 }
 
 fn commandVersion(io: Io) !void {

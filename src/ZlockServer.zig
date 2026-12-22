@@ -21,9 +21,27 @@ const Stream = net.Stream;
 const Mutex = std.Io.Mutex;
 const Timestamp = Io.Timestamp;
 
+allocator: Allocator,
 address: IpAddress,
-locks: *std.StringHashMap(Lock),
-mutex: *Mutex,
+locks: std.StringHashMap(Lock),
+mutex: Mutex,
+
+pub fn init(allocator: Allocator, address: IpAddress) ZlockServer {
+    return .{
+        .allocator = allocator,
+        .address = address,
+        .locks = std.StringHashMap(Lock).init(allocator),
+        .mutex = .init,
+    };
+}
+
+pub fn deinit(self: *ZlockServer) void {
+    var iter = self.locks.iterator();
+    while (iter.next()) |entry| {
+        self.allocator.free(entry.key_ptr.*);
+    }
+    self.locks.deinit();
+}
 
 const command = enum {
     create,
@@ -80,7 +98,7 @@ pub fn logLocks(self: *const ZlockServer, io: Io) !void {
 // dirty polling expiration handler: this was used for debugging but shall be removed in favour
 // of using the timers correctly with the new Io interface by scheduling expirations with sleep()
 // and cancelling when we unlock() a lock before its expiration.
-fn lockExpirationHandler(self: *const ZlockServer, io: Io) Cancelable!void {
+fn lockExpirationHandler(self: *ZlockServer, io: Io) Cancelable!void {
     while (true) {
         try self.mutex.lock(io);
         if (self.locks.count() > 0) {
@@ -100,7 +118,7 @@ fn lockExpirationHandler(self: *const ZlockServer, io: Io) Cancelable!void {
     }
 }
 
-pub fn start(self: *const ZlockServer, allocator: Allocator, io: Io) !void {
+pub fn start(self: *ZlockServer, io: Io) !void {
     var group = Io.Group.init;
     defer group.cancel(io);
 
@@ -112,7 +130,7 @@ pub fn start(self: *const ZlockServer, allocator: Allocator, io: Io) !void {
 
     while (true) {
         const connection = try server.accept(io);
-        try group.concurrent(io, handleConnection, .{ self, allocator, io, connection });
+        try group.concurrent(io, handleConnection, .{ self, self.allocator, io, connection });
     }
 }
 
@@ -120,7 +138,7 @@ pub fn start(self: *const ZlockServer, allocator: Allocator, io: Io) !void {
 // can be easily tested with netcat like so:
 // >> "create ExampleLockName" | ncat localhost 1998
 // >> "trylock ExampleLockName 10000" | ncat localhost 1998
-pub fn handleConnection(self: *const ZlockServer, allocator: Allocator, io: Io, connection: Stream) Cancelable!void {
+pub fn handleConnection(self: *ZlockServer, allocator: Allocator, io: Io, connection: Stream) Cancelable!void {
     defer connection.close(io);
 
     var r_buff: [1024]u8 = undefined;
@@ -180,7 +198,7 @@ pub fn handleConnection(self: *const ZlockServer, allocator: Allocator, io: Io, 
     try self.logLocks(io);
 }
 
-fn commandCreate(self: *const ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
+fn commandCreate(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
     var w_buff: [1024]u8 = undefined;
     var writer = connection.writer(io, &w_buff);
 
@@ -212,9 +230,9 @@ fn commandCreate(self: *const ZlockServer, allocator: Allocator, io: Io, args: *
         writer.interface.flush() catch return Cancelable.Canceled;
     } else {
         const new_lock: Lock = .init(std.hash.Adler32.hash(lock_name), .zero);
-        const owned_lock_name = allocator.dupe(u8, lock_name) catch return Cancelable.Canceled;
+        const owned_lock_name = self.allocator.dupe(u8, lock_name) catch return Cancelable.Canceled;
         self.locks.put(owned_lock_name, new_lock) catch {
-            allocator.free(owned_lock_name);
+            self.allocator.free(owned_lock_name);
             return Cancelable.Canceled;
         };
         writer.interface.print("{s}\n", .{@tagName(response.created)}) catch return Cancelable.Canceled;
@@ -222,7 +240,7 @@ fn commandCreate(self: *const ZlockServer, allocator: Allocator, io: Io, args: *
     }
 }
 
-fn commandTrylock(self: *const ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
+fn commandTrylock(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
     var w_buff: [1024]u8 = undefined;
     var writer = connection.writer(io, &w_buff);
 
@@ -278,7 +296,7 @@ fn commandTrylock(self: *const ZlockServer, allocator: Allocator, io: Io, args: 
     }
 }
 
-fn commandLock(self: *const ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
+fn commandLock(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
     var w_buff: [1024]u8 = undefined;
     var writer = connection.writer(io, &w_buff);
 
@@ -341,7 +359,7 @@ fn commandLock(self: *const ZlockServer, allocator: Allocator, io: Io, args: *Sp
     lock.lock(Timestamp.now(io, .real).addDuration(.fromMilliseconds(expiration_ms)));
 }
 
-fn commandUnlock(self: *const ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
+fn commandUnlock(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
     var w_buff: [1024]u8 = undefined;
     var writer = connection.writer(io, &w_buff);
 
