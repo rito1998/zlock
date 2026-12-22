@@ -143,7 +143,7 @@ fn commandServer(allocator: Allocator, io: Io, iter: *process.Args.Iterator) !vo
     }
 
     var server = ZlockServer.init(allocator, address);
-    defer server.deinit();
+    defer server.deinit(io);
 
     try server.start(io);
 }

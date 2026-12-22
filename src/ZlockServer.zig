@@ -35,7 +35,9 @@ pub fn init(allocator: Allocator, address: IpAddress) ZlockServer {
     };
 }
 
-pub fn deinit(self: *ZlockServer) void {
+pub fn deinit(self: *ZlockServer, io: Io) void {
+    self.cancelExpirationFutures(io);
+
     var iter = self.locks.iterator();
     while (iter.next()) |entry| {
         self.allocator.free(entry.key_ptr.*);
@@ -94,27 +96,38 @@ pub fn logLocks(self: *const ZlockServer, io: Io) !void {
     log.info("-----------------------------------------------", .{});
 }
 
-// expiration is better checked lazily right when a lock is accessed with isLocked(now),
-// dirty polling expiration handler: this was used for debugging but shall be removed in favour
-// of using the timers correctly with the new Io interface by scheduling expirations with sleep()
-// and cancelling when we unlock() a lock before its expiration.
-fn lockExpirationHandler(self: *ZlockServer, io: Io) Cancelable!void {
-    while (true) {
-        try self.mutex.lock(io);
-        if (self.locks.count() > 0) {
-            var iter = self.locks.iterator();
-            while (iter.next()) |lock| {
-                if (lock.value_ptr.isExpired(.now(io, .real))) {
-                    if (lock.value_ptr.state == .locked) {
-                        log.warn("lock {s} expired", .{lock.key_ptr.*});
-                        lock.value_ptr.unlock();
-                    }
-                }
-            }
-        }
-        self.mutex.unlock(io);
+fn lockExpirationHandler(
+    self: *ZlockServer,
+    allocator: Allocator,
+    io: Io,
+    lock_name: []const u8,
+    generation: u64,
+    expiration: Timestamp,
+) void {
+    defer allocator.free(lock_name);
 
-        try io.sleep(.fromMilliseconds(100), .real); // prevent busy waiting
+    while (true) {
+        const now = Timestamp.now(io, .real);
+        const remaining = now.durationTo(expiration);
+        if (remaining.nanoseconds <= 0) break;
+        io.sleep(remaining, .real) catch |err| switch (err) {
+            error.Canceled => return,
+        };
+    }
+
+    self.mutex.lock(io) catch |err| switch (err) {
+        error.Canceled => return,
+    };
+    defer self.mutex.unlock(io);
+
+    const lock = self.locks.getPtr(lock_name) orelse return;
+    // A stale timer must not release a later lease of the same lock.
+    if (lock.state == .locked and
+        lock.expiration_generation == generation and
+        lock.isExpired(Timestamp.now(io, .real)))
+    {
+        log.info("Lock {s} expired", .{lock_name});
+        lock.unlock();
     }
 }
 
@@ -125,8 +138,6 @@ pub fn start(self: *ZlockServer, io: Io) !void {
     var server = try self.address.listen(io, .{});
     log.info("Initialized server with address {f}.", .{self.address});
     defer server.deinit(io);
-
-    try group.concurrent(io, lockExpirationHandler, .{ self, io });
 
     while (true) {
         const connection = try server.accept(io);
@@ -183,19 +194,87 @@ pub fn handleConnection(self: *ZlockServer, allocator: Allocator, io: Io, connec
     const cmd = res.positionals[0] orelse return commandHelp(io, connection);
 
     try self.mutex.lock(io);
-    defer self.mutex.unlock(io);
+    var mutex_locked = true;
+    defer {
+        if (mutex_locked) self.mutex.unlock(io);
+    }
 
     switch (cmd) {
         .create => try self.commandCreate(allocator, io, &iter, connection),
-        .trylock => try self.commandTrylock(allocator, io, &iter, connection),
-        .lock => try self.commandLock(allocator, io, &iter, connection),
-        .unlock => try self.commandUnlock(allocator, io, &iter, connection),
+        .trylock => try self.commandTrylock(allocator, io, &mutex_locked, &iter, connection),
+        .lock => try self.commandLock(allocator, io, &mutex_locked, &iter, connection),
+        .unlock => try self.commandUnlock(allocator, io, &mutex_locked, &iter, connection),
         .version => try commandVersion(io, connection),
         .help => try commandHelp(io, connection),
     }
 
-    log.info("Closed the connection to {f}. Current server state: {f}", .{ connection.socket.address, self });
+    //log.info("Closed the connection to {f}. Current server state: {f}", .{ connection.socket.address, self });
     try self.logLocks(io);
+}
+
+fn startLockExpiration(
+    self: *ZlockServer,
+    io: Io,
+    lock_name: []const u8,
+    lock: *Lock,
+    duration: Io.Duration,
+) Cancelable!void {
+    const expiration = Timestamp.now(io, .real).addDuration(duration);
+    const generation = lock.lock(expiration);
+    const owned_name = self.allocator.dupe(u8, lock_name) catch {
+        lock.unlock();
+        log.err("Failed to allocate expiration timer name for lock {s}", .{lock_name});
+        return Cancelable.Canceled;
+    };
+
+    lock.expiration_future = io.concurrent(lockExpirationHandler, .{
+        self,
+        self.allocator,
+        io,
+        owned_name,
+        generation,
+        expiration,
+    }) catch |err| {
+        self.allocator.free(owned_name);
+        lock.unlock();
+        log.err("Failed to schedule expiration timer for lock {s}: {}", .{ lock_name, err });
+        return Cancelable.Canceled;
+    };
+}
+
+fn cancelExpirationFuture(self: *ZlockServer, io: Io, mutex_locked: *bool, future: *Io.Future(void)) Cancelable!void {
+    // Future.cancel waits for completion; release the mutex so the timer can finish.
+    self.mutex.unlock(io);
+    mutex_locked.* = false;
+    future.cancel(io);
+    try self.mutex.lock(io);
+    mutex_locked.* = true;
+}
+
+fn cancelExpirationFutures(self: *ZlockServer, io: Io) void {
+    const previous_cancel_protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(previous_cancel_protection);
+
+    while (true) {
+        self.mutex.lock(io) catch unreachable;
+
+        var future: ?Io.Future(void) = null;
+        var iter = self.locks.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.expiration_future) |pending| {
+                future = pending;
+                entry.value_ptr.expiration_future = null;
+                break;
+            }
+        }
+
+        self.mutex.unlock(io);
+        if (future) |*pending| {
+            pending.cancel(io);
+        } else {
+            return;
+        }
+    }
 }
 
 fn commandCreate(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
@@ -240,7 +319,7 @@ fn commandCreate(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitI
     }
 }
 
-fn commandTrylock(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
+fn commandTrylock(self: *ZlockServer, allocator: Allocator, io: Io, mutex_locked: *bool, args: *SplitIterator, connection: Stream) Cancelable!void {
     var w_buff: [1024]u8 = undefined;
     var writer = connection.writer(io, &w_buff);
 
@@ -278,16 +357,32 @@ fn commandTrylock(self: *ZlockServer, allocator: Allocator, io: Io, args: *Split
         return Cancelable.Canceled;
     };
 
-    const lock = self.locks.getPtr(lock_name) orelse {
+    var lock = self.locks.getPtr(lock_name) orelse {
         writer.interface.print("{s}\n", .{@tagName(response.not_found)}) catch return Cancelable.Canceled;
         writer.interface.flush() catch return Cancelable.Canceled;
         return Cancelable.Canceled;
     };
 
     if (lock.state == .unlocked) {
-        writer.interface.print("{s}\n", .{@tagName(response.granted)}) catch return Cancelable.Canceled;
-        writer.interface.flush() catch return Cancelable.Canceled;
-        lock.lock(Timestamp.now(io, .real).addDuration(.fromMilliseconds(expiration_ms)));
+        if (lock.expiration_future) |previous| {
+            var future = previous;
+            lock.expiration_future = null;
+            try self.cancelExpirationFuture(io, mutex_locked, &future);
+            lock = self.locks.getPtr(lock_name) orelse {
+                writer.interface.print("{s}\n", .{@tagName(response.not_found)}) catch return Cancelable.Canceled;
+                writer.interface.flush() catch return Cancelable.Canceled;
+                return Cancelable.Canceled;
+            };
+        }
+
+        if (lock.state == .unlocked) {
+            try self.startLockExpiration(io, lock_name, lock, .fromMilliseconds(expiration_ms));
+            writer.interface.print("{s}\n", .{@tagName(response.granted)}) catch return Cancelable.Canceled;
+            writer.interface.flush() catch return Cancelable.Canceled;
+        } else {
+            writer.interface.print("{s}\n", .{@tagName(response.denied)}) catch return Cancelable.Canceled;
+            writer.interface.flush() catch return Cancelable.Canceled;
+        }
     } else {
         log.info("lock {s} is already held, denying lock from {f}", .{ lock_name, connection.socket.address });
 
@@ -296,7 +391,7 @@ fn commandTrylock(self: *ZlockServer, allocator: Allocator, io: Io, args: *Split
     }
 }
 
-fn commandLock(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
+fn commandLock(self: *ZlockServer, allocator: Allocator, io: Io, mutex_locked: *bool, args: *SplitIterator, connection: Stream) Cancelable!void {
     var w_buff: [1024]u8 = undefined;
     var writer = connection.writer(io, &w_buff);
 
@@ -322,7 +417,6 @@ fn commandLock(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitIte
         writer.interface.flush() catch return Cancelable.Canceled;
         return Cancelable.Canceled;
     };
-    log.debug("lock_name={s} len={d}", .{ lock_name, lock_name.len });
 
     const expiration_arg = res.positionals[1] orelse {
         log.info("missing expiration milliseconds from {f}", .{connection.socket.address});
@@ -341,12 +435,22 @@ fn commandLock(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitIte
         return Io.Cancelable.Canceled;
     };
 
-    while (lock.state == .locked) {
-        self.mutex.unlock(io);
-        try io.sleep(.fromMilliseconds(100), .real);
-        try self.mutex.lock(io);
+    while (true) {
+        if (lock.state == .locked) {
+            self.mutex.unlock(io);
+            mutex_locked.* = false;
+            try io.sleep(.fromMilliseconds(100), .real);
+            try self.mutex.lock(io);
+            mutex_locked.* = true;
+        } else if (lock.expiration_future) |previous| {
+            var future = previous;
+            lock.expiration_future = null;
+            try self.cancelExpirationFuture(io, mutex_locked, &future);
+        } else {
+            break;
+        }
 
-        // Re-resolve lock after releasing mutex, as the array may have moved.
+        // Re-resolve after releasing the mutex because the map may have resized.
         lock = self.locks.getPtr(lock_name) orelse {
             writer.interface.print("{s}\n", .{@tagName(response.not_found)}) catch return Io.Cancelable.Canceled;
             writer.interface.flush() catch return Io.Cancelable.Canceled;
@@ -354,12 +458,12 @@ fn commandLock(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitIte
         };
     }
 
+    try self.startLockExpiration(io, lock_name, lock, .fromMilliseconds(expiration_ms));
     writer.interface.print("{s}\n", .{@tagName(response.granted)}) catch return Io.Cancelable.Canceled;
     writer.interface.flush() catch return Io.Cancelable.Canceled;
-    lock.lock(Timestamp.now(io, .real).addDuration(.fromMilliseconds(expiration_ms)));
 }
 
-fn commandUnlock(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitIterator, connection: Stream) Cancelable!void {
+fn commandUnlock(self: *ZlockServer, allocator: Allocator, io: Io, mutex_locked: *bool, args: *SplitIterator, connection: Stream) Cancelable!void {
     var w_buff: [1024]u8 = undefined;
     var writer = connection.writer(io, &w_buff);
 
@@ -393,6 +497,12 @@ fn commandUnlock(self: *ZlockServer, allocator: Allocator, io: Io, args: *SplitI
     };
 
     lock.unlock();
+    if (lock.expiration_future) |previous| {
+        var future = previous;
+        lock.expiration_future = null;
+        try self.cancelExpirationFuture(io, mutex_locked, &future);
+    }
+
     writer.interface.print("{s}\n", .{@tagName(response.unlocked)}) catch return Cancelable.Canceled;
     writer.interface.flush() catch return Cancelable.Canceled;
 }
@@ -432,4 +542,31 @@ test "test StringHashMap in zig" {
 
     const value = map.get("abc") orelse return log.debug("not found", .{});
     log.warn("found abc = {d}", .{value});
+}
+
+test "unlock cancels its expiration task" {
+    const io = std.testing.io;
+    const address = try IpAddress.parseLiteral("[::1]:1998");
+    var server = ZlockServer.init(std.testing.allocator, address);
+    defer server.deinit(io);
+
+    const lock_name = try server.allocator.dupe(u8, "cancel-test");
+    try server.locks.put(lock_name, Lock.init(1, .zero));
+
+    try server.mutex.lock(io);
+    var mutex_locked = true;
+    defer {
+        if (mutex_locked) server.mutex.unlock(io);
+    }
+
+    const lock = server.locks.getPtr(lock_name).?;
+    try server.startLockExpiration(io, lock_name, lock, .fromMilliseconds(60_000));
+    lock.unlock();
+
+    var future = lock.expiration_future.?;
+    lock.expiration_future = null;
+    try server.cancelExpirationFuture(io, &mutex_locked, &future);
+
+    try std.testing.expectEqual(Lock.State.unlocked, lock.state);
+    try std.testing.expect(lock.expiration_future == null);
 }
